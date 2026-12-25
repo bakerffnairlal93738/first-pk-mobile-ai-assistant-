@@ -17,6 +17,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Detect Android project directory
+        run: |
+          if [ -f "./app/build.gradle.kts" ] || [ -f "./app/build.gradle" ]; then
+            PROJECT_DIR="."
+          elif [ -f "./first-pk-mobile-ai-assistant-/app/build.gradle.kts" ] || [ -f "./first-pk-mobile-ai-assistant-/app/build.gradle" ]; then
+            PROJECT_DIR="first-pk-mobile-ai-assistant-"
+          else
+            FOUND_BUILD="$(find . -maxdepth 4 \( -path "*/app/build.gradle.kts" -o -path "*/app/build.gradle" \) -not -path "*/.git/*" | sort | head -n 1 || true)"
+            if [ -z "$FOUND_BUILD" ]; then
+              echo "Error: Could not locate Android app/build.gradle(.kts) in repository."
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$(dirname "$FOUND_BUILD")")"
+            PROJECT_DIR="${PROJECT_DIR#./}"
+            if [ -z "$PROJECT_DIR" ]; then
+              PROJECT_DIR="."
+            fi
+          fi
+          echo "Detected Android project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "APP_DIR=${PROJECT_DIR}/app" >> "$GITHUB_ENV"
+
       - name: Set up Temurin Java 21
         uses: actions/setup-java@v4
         with:
@@ -79,18 +101,82 @@ jobs:
           echo "Installed build-tools:"
           ls -1 "$ANDROID_SDK_DIR/build-tools" || true
 
+      - name: Decode Google Services JSON or enable CI fallback
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          TARGET_GS_JSON="${APP_DIR}/google-services.json"
+          FALLBACK_XML="${APP_DIR}/src/main/res/values/ci_google_services_fallback.xml"
+
+          validate_google_services_json() {
+            python3 - "$1" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          if not isinstance(data, dict) or "project_info" not in data or "client" not in data:
+              raise ValueError("Missing required top-level keys: project_info / client")
+          PY
+          }
+
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            rm -f "$FALLBACK_XML"
+            mkdir -p "$(dirname "$TARGET_GS_JSON")"
+            if ! printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '\n\r\t ' | base64 --decode > "$TARGET_GS_JSON"; then
+              echo "Error: Failed to base64-decode GOOGLE_SERVICES_JSON_B64 secret."
+              rm -f "$TARGET_GS_JSON"
+              exit 1
+            fi
+            if ! validate_google_services_json "$TARGET_GS_JSON"; then
+              echo "Error: Decoded GOOGLE_SERVICES_JSON_B64 is not a valid Firebase google-services.json file."
+              rm -f "$TARGET_GS_JSON"
+              exit 1
+            fi
+            echo "FIREBASE_CONFIGURED=true" >> "$GITHUB_ENV"
+            echo "DECODED_GS_JSON=true" >> "$GITHUB_ENV"
+            echo "::notice::Decoded GOOGLE_SERVICES_JSON_B64 into ${TARGET_GS_JSON}."
+          elif [ -f "$TARGET_GS_JSON" ] && [ -s "$TARGET_GS_JSON" ]; then
+            rm -f "$FALLBACK_XML"
+            if ! validate_google_services_json "$TARGET_GS_JSON"; then
+              echo "Error: Existing ${TARGET_GS_JSON} is not a valid Firebase google-services.json file."
+              exit 1
+            fi
+            echo "FIREBASE_CONFIGURED=true" >> "$GITHUB_ENV"
+            echo "DECODED_GS_JSON=false" >> "$GITHUB_ENV"
+            echo "::notice::Using existing ${TARGET_GS_JSON} from repository."
+          else
+            echo "FIREBASE_CONFIGURED=false" >> "$GITHUB_ENV"
+            echo "DECODED_GS_JSON=false" >> "$GITHUB_ENV"
+            echo "::warning::google-services.json is missing and GOOGLE_SERVICES_JSON_B64 secret is not configured. Building debug APK with CI Firebase fallback."
+            if [ -d "${APP_DIR}/src/main/res/values" ]; then
+              if ! grep -rq 'name="default_web_client_id"' "${APP_DIR}/src/main/res/values"; then
+                cat <<'EOF' > "$FALLBACK_XML"
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- Temporary CI-only fallback generated when Firebase google-services.json is absent. -->
+              <string name="default_web_client_id" translatable="false">ci-disabled-placeholder</string>
+          </resources>
+          EOF
+                echo "CREATED_CI_FALLBACK_XML=true" >> "$GITHUB_ENV"
+              fi
+            fi
+          fi
+
       - name: Create temporary debug keystore
         run: |
-          if [ -f "./debug.keystore" ]; then
-            echo "Temporary debug keystore already exists at ./debug.keystore."
+          KEYSTORE_PATH="${PROJECT_DIR}/debug.keystore"
+          if [ -f "$KEYSTORE_PATH" ]; then
+            echo "Temporary debug keystore already exists at ${KEYSTORE_PATH}."
           else
-            echo "Generating temporary debug keystore at ./debug.keystore..."
+            echo "Generating temporary debug keystore at ${KEYSTORE_PATH}..."
             KEYTOOL_BIN="${JAVA_HOME}/bin/keytool"
             if [ ! -x "$KEYTOOL_BIN" ]; then
               KEYTOOL_BIN="$(command -v keytool)"
             fi
             "$KEYTOOL_BIN" -genkeypair \
-              -keystore ./debug.keystore \
+              -keystore "$KEYSTORE_PATH" \
               -alias androiddebugkey \
               -keyalg RSA \
               -keysize 2048 \
@@ -99,16 +185,36 @@ jobs:
               -keypass android \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-          if [ ! -f "./debug.keystore" ]; then
-            echo "Error: Failed to create ./debug.keystore."
+          if [ ! -f "$KEYSTORE_PATH" ]; then
+            echo "Error: Failed to create ${KEYSTORE_PATH}."
             exit 1
           fi
-          echo "Verified ./debug.keystore exists."
+          echo "Verified ${KEYSTORE_PATH} exists."
 
       - name: Build the debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -o pipefail
-          gradle :app:assembleDebug --stacktrace --no-daemon --no-build-cache --no-configuration-cache --max-workers=2 2>&1 | tee /tmp/gradle-build.log
+          EXTRA_ARGS=()
+          if [ "${FIREBASE_CONFIGURED}" != "true" ]; then
+            EXTRA_ARGS+=("-PgoogleServices.missing.passthrough=true")
+          fi
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew || true
+            GRADLE_CMD=("./gradlew")
+          else
+            GRADLE_CMD=("gradle")
+          fi
+          echo "Running build using: ${GRADLE_CMD[*]} (working dir: ${PROJECT_DIR}, firebase: ${FIREBASE_CONFIGURED})"
+          "${GRADLE_CMD[@]}" :app:assembleDebug \
+            "${EXTRA_ARGS[@]}" \
+            --stacktrace \
+            --no-daemon \
+            --no-build-cache \
+            --no-configuration-cache \
+            --max-workers=2 \
+            -Djava.awt.headless=true \
+            2>&1 | tee /tmp/gradle-build.log
 
       - name: Report build failure diagnostics
         if: failure()
@@ -126,12 +232,12 @@ jobs:
 
       - name: Verify the APK
         run: |
-          EXPECTED_APK="app/build/outputs/apk/debug/app-debug.apk"
+          EXPECTED_APK="${APP_DIR}/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$EXPECTED_APK" ]; then
             echo "Error: Expected debug APK not found at $EXPECTED_APK"
-            if [ -d "app/build/outputs/apk" ]; then
-              echo "Discovered APK files inside app/build/outputs/apk:"
-              find app/build/outputs/apk -type f -name "*.apk" || true
+            if [ -d "${APP_DIR}/build/outputs/apk" ]; then
+              echo "Discovered APK files inside ${APP_DIR}/build/outputs/apk:"
+              find "${APP_DIR}/build/outputs/apk" -type f -name "*.apk" || true
             fi
             exit 1
           fi
@@ -152,7 +258,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.APP_DIR }}/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
       - name: Prepare APK release asset
@@ -161,7 +267,7 @@ jobs:
           REPO_FULL: ${{ github.repository }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
+          SOURCE_APK="${APP_DIR}/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$SOURCE_APK" ] || [ ! -s "$SOURCE_APK" ]; then
             echo "Error: Verified APK missing or empty at $SOURCE_APK"
             exit 1
@@ -193,6 +299,7 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           COMMIT_SHA: ${{ github.sha }}
+          FIREBASE_STATUS: ${{ env.FIREBASE_CONFIGURED }}
         run: |
           gh --version
           if [ -z "$ASSET_PATH" ] || [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ]; then
@@ -218,6 +325,7 @@ jobs:
           - **Run Number**: ${RUN_NUMBER}
           - **Run Attempt**: ${RUN_ATTEMPT}
           - **Source Commit SHA**: ${COMMIT_SHA}
+          - **Firebase Config**: ${FIREBASE_STATUS}
           - **Purpose**: Intended for testing (not a Play Store production release)
           - **Signing**: Signed only with a temporary debug keystore
           EOF
@@ -233,15 +341,25 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_title=${RELEASE_TITLE}" >> "$GITHUB_OUTPUT"
 
+      - name: Clean up temporary CI files
+        if: always()
+        run: |
+          if [ "${DECODED_GS_JSON}" = "true" ] && [ -n "${APP_DIR}" ]; then
+            rm -f "${APP_DIR}/google-services.json"
+          fi
+          if [ "${CREATED_CI_FALLBACK_XML}" = "true" ] && [ -n "${APP_DIR}" ]; then
+            rm -f "${APP_DIR}/src/main/res/values/ci_google_services_fallback.xml"
+          fi
+
       - name: Report APK download result
         if: always() && (steps.publish_release.outcome == 'success' || steps.publish_release.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_OUTCOME: ${{ steps.publish_release.outcome }}
-          BUILD_OUTCOME: ${{ steps.prepare_asset.outcome }}
           ASSET_NAME: ${{ steps.prepare_asset.outputs.asset_name }}
           RUN_NUMBER: ${{ github.run_number }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          FIREBASE_STATUS: ${{ env.FIREBASE_CONFIGURED }}
         run: |
           RELEASE_TAG="debug-apk-build-${RUN_NUMBER}-${RUN_ATTEMPT}"
           RELEASE_TITLE="Debug APK Build #${RUN_NUMBER}"
@@ -260,6 +378,7 @@ jobs:
               echo "- **Release Title**: $RELEASE_TITLE"
               echo "- **Release Page URL**: $RELEASE_URL"
               echo "- **APK Asset Filename**: \`$ASSET_NAME\`"
+              echo "- **Firebase Config**: \`$FIREBASE_STATUS\`"
               echo ""
               echo "You can download \`$ASSET_NAME\` directly from the **Assets** section on the GitHub Release page."
               echo "The normal GitHub Actions artifact (\`app-debug-apk\`) is also available as a backup."
@@ -272,6 +391,7 @@ jobs:
               echo "> **Warning:** Creating the GitHub Release failed, so no release URL was published."
               echo ""
               echo "- **APK Build Status**: Succeeded"
+              echo "- **Firebase Config**: \`$FIREBASE_STATUS\`"
               echo "- **Backup Download**: Download the GitHub Actions artifact named \`app-debug-apk\` from this workflow run."
             } >> "$GITHUB_STEP_SUMMARY"
           fi

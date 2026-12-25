@@ -25,3 +25,8 @@ local.properties
 .env
 debug.keystore
 *-debug.log
+
+# Firebase config (injected via GitHub Secret GOOGLE_SERVICES_JSON_B64 in CI)
+google-services.json
+**/google-services.json
+**/app/src/main/res/values/ci_google_services_fallback.xml
